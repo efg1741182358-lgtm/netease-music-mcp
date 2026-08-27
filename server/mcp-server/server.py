@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
-import http.server, json, os, urllib.request, urllib.parse, threading, uuid, time
+import http.server, json, os, urllib.request, urllib.parse, threading, uuid, time, hmac
 from http.server import HTTPServer
 
 NETEASE_COOKIE = os.environ.get("NETEASE_COOKIE", "")
-PORT = int(os.environ.get("MCP_PORT", "3456"))
+# PaaS 平台（Zeabur / Railway 等）注入的是 PORT，自建时用 MCP_PORT
+PORT = int(os.environ.get("MCP_PORT") or os.environ.get("PORT") or 3456)
+HOST = os.environ.get("MCP_HOST", "0.0.0.0")
+# 留空 = 不鉴权（保持旧行为）；设了就要求客户端带上 token
+MCP_TOKEN = os.environ.get("MCP_TOKEN", "")
 SESSION_ID = str(uuid.uuid4())
 
 def netease_request(url, data=None):
@@ -250,14 +254,38 @@ class MCPHandler(http.server.BaseHTTPRequestHandler):
         if self.path == '/health':
             self._json_response({"status": "ok", "tools": len(TOOLS)})
         elif self.path.startswith('/sse'):
+            if not self._authorized():
+                return self._unauthorized()
             self._handle_sse()
         else:
             self.send_error(404)
     def do_POST(self):
         if self.path.startswith('/mcp') or self.path.startswith('/message'):
+            if not self._authorized():
+                return self._unauthorized()
             self._handle_mcp()
         else:
             self.send_error(404)
+    def _authorized(self):
+        if not MCP_TOKEN:
+            return True
+        auth = self.headers.get('Authorization', '')
+        if auth.startswith('Bearer '):
+            token = self._header_utf8(auth[7:].strip())
+        else:
+            token = self._header_utf8(self.headers.get('X-MCP-Token', ''))
+        if not token:
+            query = urllib.parse.urlparse(self.path).query
+            token = urllib.parse.parse_qs(query).get('token', [''])[0]
+        return hmac.compare_digest(token.encode('utf-8'), MCP_TOKEN.encode('utf-8'))
+    def _header_utf8(self, value):
+        # http.server 按 latin-1 解 header，非 ASCII 的 token 要还原回 utf-8
+        try:
+            return value.encode('latin-1').decode('utf-8')
+        except (UnicodeEncodeError, UnicodeDecodeError):
+            return value
+    def _unauthorized(self):
+        self._json_response({"error": "unauthorized"}, status=401)
     def _cors(self):
         self.send_header('Access-Control-Allow-Origin', '*')
         self.send_header('Access-Control-Allow-Headers', '*')
@@ -320,5 +348,11 @@ class ThreadedHTTPServer(HTTPServer):
 if __name__ == '__main__':
     print("NetEase Music MCP v2 on port " + str(PORT))
     print("Tools: " + str(len(TOOLS)))
-    server = ThreadedHTTPServer(('0.0.0.0', PORT), MCPHandler)
+    if MCP_TOKEN:
+        print("Auth: on (MCP_TOKEN)")
+    else:
+        print("Auth: OFF - anyone who can reach " + HOST + ":" + str(PORT) + " controls your account")
+    if not get_csrf():
+        print("Warning: no __csrf found in NETEASE_COOKIE - write ops will fail")
+    server = ThreadedHTTPServer((HOST, PORT), MCPHandler)
     server.serve_forever()
