@@ -20,6 +20,7 @@
 - ➖ **删歌** — 从歌单里移除
 - 📊 **听歌记录** — 看你最近在循环什么、播了几次
 - ❤️ **收藏** — 红心 / 取消红心
+- 📝 **改简介** — 给歌单写/改简介
 - ✨ **每日推荐** — 获取今天app给你的 30 首个性化推荐（机也要品鉴！）
 
 
@@ -107,19 +108,33 @@ cp .env.example .env
 编辑 `.env`：
 
 ```
-NETEASE_COOKIE=MUSIC_U=你的值; __csrf=你的值
+NETEASE_COOKIE="MUSIC_U=你的值; __csrf=你的值"
 MCP_PORT=3456
+MCP_TOKEN=一串随机字符串
 ```
+
+cookie 的**引号必须保留** —— 值里有空格和分号，不加引号会被 shell 从分号处截断。
+
+`MCP_TOKEN` 留空就是不鉴权 —— 那样任何人只要能连上这个端口，就能操作你的网易云账号。
+只在内网 / 只对自己 IP 开放时可以留空，暴露到公网请务必设上（`openssl rand -hex 32` 生成一个）。
 
 ### 4. 启动
 
 ```bash
-export $(cat .env | xargs)
+set -a; source .env; set +a
 cd server/mcp-server
 python3 server.py
 ```
 
 看到 `NetEase Music MCP v2 on port 3456` 就好了。
+
+> ⚠️ 别用 `export $(cat .env | xargs)`。cookie 值里带空格和分号，会被切成两半：
+> `NETEASE_COOKIE` 只剩 `MUSIC_U=xxx;`，`__csrf` 变成了另一个环境变量；`.env` 里的注释行还会报
+> `export: '#': not a valid identifier`。
+> 结果是搜歌、看歌单正常，但建歌单 / 加歌 / 删歌 / 红心全部失败，很容易误判成 cookie 过期。
+>
+> 用 `source` 的前提是 cookie 那行**加了引号**，否则 shell 同样会在分号处断开。
+> 启动时如果打印了 `Warning: no __csrf found`，就是踩到这两个坑之一了。
 
 ### 5. 连接你的 MCP 客户端
 
@@ -129,7 +144,13 @@ python3 server.py
 http://你的服务器IP:3456/mcp
 ```
 
-应该显示 9 个工具已连接。
+设了 `MCP_TOKEN` 的话，客户端要带上它 —— 三种方式任选：
+
+- 请求头 `Authorization: Bearer 你的token`（推荐）
+- 请求头 `X-MCP-Token: 你的token`
+- 只能填 URL 的客户端：`http://你的服务器IP:3456/mcp?token=你的token`（注意 token 会进反代日志）
+
+应该显示 10 个工具已连接。
 
 ---
 
@@ -142,9 +163,49 @@ http://你的服务器IP:3456/mcp
 
 ## 注意事项
 
-- `like_song` 在服务器 IP 与你常用 IP 差异较大时可能触发网易云风控
+### 安全（先看这个）
+
+- **这个服务默认没有鉴权**。不设 `MCP_TOKEN` 的话，任何人只要能连上 `IP:3456`，
+  就能建歌单、从你歌单里删歌、红心、把你全部听歌记录读走 —— 不需要密码，扫到端口就行。
+  暴露公网就一定要设 `MCP_TOKEN`，或者用安全组只放行你自己的出口 IP。
+- **cookie 就是你的账号本体**。`MUSIC_U` 泄漏了，对方能做的远不止这 10 个工具（改资料、关注、评论都行）。
+  `.env` 已经在 `.gitignore` 里，别 commit；放 PaaS 环境变量意味着平台方和能进你 dashboard 的人都拿得到。
+- **明文 HTTP**。自建服务器建议 `MCP_HOST=127.0.0.1` 绑本地，前面套一层 caddy / nginx 做 HTTPS，
+  顺手还能加 Basic Auth。
+- **这是单用户服务**。全服务只绑一份 cookie，谁连上都是在操作你的账号 —— 别把端点分享给朋友。
+
+### 账号和风控
+
+- `like_song` 在服务器 IP 与你常用 IP 差异较大时可能触发网易云风控。海外机器（PaaS 默认多在美区）
+  更容易踩，严重时会让 cookie 直接失效。想稳就用国内轻量服务器，并且别频繁换 IP。
 - `__csrf` 会过期，如果 POST 操作失败，重新从浏览器抓一下
 - `MUSIC_U` 一般能撑几个月
+- 想快速判断 cookie 死没死：调 `list_my_playlists`，返回 `Failed to get user ID` 就是 cookie 的问题，不是网络
+- 换了 cookie 记得重启进程；PaaS 上改完环境变量要 redeploy 才生效
+
+### 长期运行
+
+- 前台跑 `python3 server.py`，SSH 一断就没了。建议用 systemd：
+
+```ini
+# /etc/systemd/system/netease-mcp.service
+[Service]
+EnvironmentFile=/opt/netease-music-mcp/.env
+WorkingDirectory=/opt/netease-music-mcp/server/mcp-server
+ExecStart=/usr/bin/python3 server.py
+Restart=always
+
+[Install]
+WantedBy=multi-user.target
+```
+
+  （`EnvironmentFile` 是逐行读取的，双引号会被正确剥掉，不会踩前面 `xargs` 那个坑）
+
+- 每个请求开一个线程且没有上限，`/sse` 每连一个就长期占一个线程 —— 又一个别裸奔在公网上的理由
+- 健康检查用 `GET /health`，返回 `{"status":"ok","tools":10}`（这个接口不需要 token）
+
+### 其他
+
 - 如果想要原版的网页播放器（歌词同步、进度条），请参考[原仓库](https://github.com/Cheiineeey/netease-music-mcp)的 `frontend/` 目录
 - 兼容：橘瓣 / Cherry Studio / 所有支持 Streamable HTTP 的 MCP 客户端
 - 部署环境：推荐一台自己的云服务器（阿里云 / 腾讯云轻量均可），当然，也可以使用 Zeabur、Railway 等 PaaS 平台部署，建议参考这个思路微调：
@@ -159,18 +220,29 @@ Zeabur部署：
 
 3. Start Command 填：`python3 server.py`
 
-4. 环境变量里加两个：
+4. 环境变量里加三个：
 
    - `MCP_PORT` = `8080`（Zeabur默认暴露这个）
    - `NETEASE_COOKIE` = `MUSIC_U=你的值; __csrf=你的值`
+   - `MCP_TOKEN` = 一串随机字符串（PaaS 上没法用防火墙，这个一定要设）
 
 5. 端口设置里暴露 `8080`，协议选 HTTP
 
 6. 部署完之后MCP端点就是：`https://你的应用名.zeabur.app/mcp`
 
 Railway或其他也类似
-
 ```
+
+PaaS 上还要注意：
+
+- 平台后台填环境变量时**不要加引号**（引号只是给 shell 读 `.env` 用的，PaaS 面板是原样取值，
+  加了引号反而会被当成 cookie 的一部分）
+- 平台注入的端口变量叫 `PORT` 不是 `MCP_PORT`，两个现在都认，但显式设一个更保险
+- 仓库根目录和 `server/mcp-server/` 各放了一个空的 `requirements.txt`，是给 Nixpacks 这类构建器
+  识别 Python 项目用的（只有一个 `server.py` 时可能识别不出来）。不要删
+- **副本数锁死 1**。`SESSION_ID` 是进程启动时生成的，多副本会让 `Mcp-Session-Id` 在请求间跳变，
+  严格校验 session 的客户端会断连。反正没有共享状态，扩容也没意义
+- 免费额度会休眠：无状态所以冷启没问题，但 `/sse` 长连接会被掐，优先用 `/mcp`
 
 
 ---
